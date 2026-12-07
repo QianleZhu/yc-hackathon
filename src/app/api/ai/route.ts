@@ -5,11 +5,19 @@ import {
   type AiEditStep,
 } from '@/features/canvas/aiEditSteps';
 import { gbrainQueryLogged } from '@/lib/gbrain';
+import {
+  chatJsonWithDashScope,
+  chatTextWithDashScope,
+  getDashScopeConfig,
+  resolveAiProvider,
+  transcribeAudioWithDashScope,
+} from '@/lib/ai/dashscope';
 
-// Server-side only. Set GEMINI_API_KEY in the environment.
+// Server-side only. Defaults to Alibaba Cloud Bailian (DASHSCOPE_API_KEY);
+// set AI_PROVIDER=gemini + GEMINI_API_KEY to roll back to Gemini.
 export const runtime = 'nodejs';
 
-const MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
 const MAX_AI_EDIT_STEPS = 24;
 const MAX_AI_EDIT_TEXT = 4000;
 const MAX_AI_TARGET_TEXT = 500;
@@ -170,6 +178,92 @@ export async function POST(req: Request) {
     });
   }
 
+  const provider = resolveAiProvider();
+
+  if (provider === 'dashscope') {
+    const config = getDashScopeConfig();
+    if (!config.apiKey) {
+      return Response.json(
+        { error: 'DASHSCOPE_API_KEY is not set on the server.' },
+        { status: 500 }
+      );
+    }
+
+    try {
+      let effectivePrompt = prompt;
+      let transcript: string | undefined;
+
+      // Two-stage voice edit for Bailian:
+      // 1) Transcribe spoken audio via Qwen3-ASR-Flash
+      // 2) Turn the transcribed instruction + doc context into JSON edit steps
+      if (mode === 'edit' && hasAudio && audio) {
+        transcript = (await transcribeAudioWithDashScope(audio)).trim();
+        if (!transcript) {
+          return Response.json(
+            { error: 'Could not transcribe any speech from the audio.' },
+            { status: 422 }
+          );
+        }
+        effectivePrompt = prompt ? `${prompt}\n\n${transcript}` : transcript;
+      }
+
+      const brain = await gbrainQueryLogged(
+        selection ? `${effectivePrompt}\n\n${selection}` : effectivePrompt,
+        'query',
+        'ai'
+      );
+      const brainBlock =
+        brain.ok && brain.text
+          ? `Relevant knowledge from the company brain (gbrain). Use it to ground your answer; cite page slugs when you rely on them:\n\n${brain.text}\n\n---\n\n`
+          : '';
+
+      if (mode === 'edit') {
+        const editPrompt = `${brainBlock}${buildEditPrompt(
+          effectivePrompt,
+          context,
+          selection
+        )}`;
+        const raw = await chatJsonWithDashScope(
+          [
+            {
+              role: 'system',
+              content:
+                'You are an AI collaborator editing a shared document. Always reply with a valid JSON object matching the requested schema.',
+            },
+            { role: 'user', content: editPrompt },
+          ],
+          { temperature: 0.2 }
+        );
+        const parsed = extractJson(raw);
+        const steps = limitAiEditSteps(normalizeAiEditSteps(parsed));
+
+        if (steps.length === 0) {
+          return Response.json(
+            { error: 'AI did not return any valid edit steps.' },
+            { status: 502 }
+          );
+        }
+
+        return Response.json({
+          steps,
+          ...(transcript ? { transcript } : {}),
+        } satisfies AiEditResponse & { transcript?: string });
+      }
+
+      const userContent = context
+        ? `${brainBlock}Here is the current canvas content (Markdown):\n\n${context}\n\n---\n\nRequest: ${effectivePrompt}\n\nRespond in Markdown. Do not restate the existing content unless asked.`
+        : `${brainBlock}${effectivePrompt}`;
+
+      const text = await chatTextWithDashScope([
+        { role: 'user', content: userContent },
+      ]);
+      return Response.json({ text });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Unknown error';
+      return Response.json({ error: message }, { status: 502 });
+    }
+  }
+
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
     return Response.json(
@@ -215,7 +309,7 @@ export async function POST(req: Request) {
             ]
           : editPrompt;
       const response = await ai.models.generateContent({
-        model: MODEL,
+        model: GEMINI_MODEL,
         contents,
         config: {
           responseMimeType: 'application/json',
@@ -236,7 +330,7 @@ export async function POST(req: Request) {
     }
 
     const response = await ai.models.generateContent({
-      model: MODEL,
+      model: GEMINI_MODEL,
       contents,
     });
     return Response.json({ text: response.text ?? '' });

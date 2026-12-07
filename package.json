@@ -7,7 +7,8 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "agent": "tsx agent/index.ts"
+    "agent": "tsx agent/index.ts",
+    "check:ai": "tsx scripts/check-env.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.68.0",

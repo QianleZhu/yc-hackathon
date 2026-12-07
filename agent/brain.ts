@@ -1,11 +1,19 @@
 import { spawn, spawnSync } from 'node:child_process';
 import Anthropic from '@anthropic-ai/sdk';
 import { GoogleGenAI, Type } from '@google/genai';
+import {
+  chatJsonWithDashScope,
+  chatTextWithDashScope,
+  getDashScopeConfig,
+} from '../src/lib/ai/dashscope';
 import type { BlockSnapshot } from './session';
 
 /**
- * Cogno's thinking brain runs on one of three providers:
+ * Cogno's thinking brain runs on one of four providers:
  *
+ *   dashscope     — DASHSCOPE_API_KEY → Alibaba Cloud Bailian (OpenAI-compatible
+ *                   /chat/completions with response_format: json_object).
+ *                   AGENT_MODEL / DASHSCOPE_MODEL (default qwen-plus).
  *   anthropic-api — ANTHROPIC_API_KEY → Anthropic SDK, structured outputs,
  *                   adaptive thinking, prompt caching. AGENT_MODEL
  *                   (default claude-opus-4-8). Production-ready.
@@ -17,11 +25,11 @@ import type { BlockSnapshot } from './session';
  *                   (same key the Next.js /api/ai route uses). GEMINI_MODEL
  *                   (default gemini-2.5-flash). Production-ready.
  *
- * Selection: AGENT_BRAIN=claude|gemini forces a family; otherwise
- * ANTHROPIC_API_KEY > local claude CLI > GEMINI_API_KEY. All providers share
- * the same conversation memory semantics.
+ * Selection: AGENT_BRAIN=dashscope|claude|gemini forces a family; otherwise
+ * DASHSCOPE_API_KEY > ANTHROPIC_API_KEY > GEMINI_API_KEY > local claude CLI.
+ * All providers share the same conversation memory semantics.
  */
-export type BrainProvider = 'anthropic-api' | 'claude-cli' | 'gemini';
+export type BrainProvider = 'dashscope' | 'anthropic-api' | 'claude-cli' | 'gemini';
 
 let cachedProvider: BrainProvider | null = null;
 
@@ -35,11 +43,20 @@ function hasClaudeCli(): boolean {
 
 export function brainProvider(): BrainProvider {
   if (cachedProvider) return cachedProvider;
-  const pref = (process.env.AGENT_BRAIN || '').toLowerCase();
-  if (pref === 'gemini') {
+  const pref = (process.env.AGENT_BRAIN || '').trim().toLowerCase();
+  if (
+    pref === 'dashscope' ||
+    pref === 'qwen' ||
+    pref === 'bailian' ||
+    pref === 'openai-compatible'
+  ) {
+    cachedProvider = 'dashscope';
+  } else if (pref === 'gemini') {
     cachedProvider = 'gemini';
   } else if (pref === 'claude' || pref === 'anthropic') {
     cachedProvider = process.env.ANTHROPIC_API_KEY ? 'anthropic-api' : 'claude-cli';
+  } else if (process.env.DASHSCOPE_API_KEY) {
+    cachedProvider = 'dashscope';
   } else if (process.env.ANTHROPIC_API_KEY) {
     cachedProvider = 'anthropic-api';
   } else if (process.env.GEMINI_API_KEY) {
@@ -50,13 +67,15 @@ export function brainProvider(): BrainProvider {
   } else if (hasClaudeCli()) {
     cachedProvider = 'claude-cli';
   } else {
-    cachedProvider = 'claude-cli'; // ping will fail with a clear error
+    cachedProvider = 'dashscope'; // ping will fail with a clear DASHSCOPE_API_KEY error
   }
   return cachedProvider;
 }
 
 export function brainModel(): string {
   switch (brainProvider()) {
+    case 'dashscope':
+      return process.env.AGENT_MODEL || getDashScopeConfig().model;
     case 'anthropic-api':
       return process.env.AGENT_MODEL || 'claude-opus-4-8';
     case 'claude-cli':
@@ -321,6 +340,17 @@ const CLI_JSON_INSTRUCTION = `
 Output format — reply with ONLY a JSON object, no prose, no code fences:
 {"thought": "<one short sentence>", "ops": [{"action": "append_after" | "replace" | "delete", "blockId": "<id or null>", "markdown": "<markdown or null>"}]}`;
 
+function dashScopeJsonInstruction(): string {
+  const imageNote = process.env.GEMINI_API_KEY
+    ? `| {"action": "generate_image", "blockId": "<id or null>", "prompt": "<visual prompt>", "alt": "<short alt>", "aspectRatio": "16:9", "imageSize": "1K"}`
+    : 'Note: image generation is currently disabled — do NOT emit "generate_image" ops; use concise prose or a ```mermaid diagram instead.';
+  return `
+
+Output format — reply with ONLY a valid JSON object matching this exact schema:
+{"thought": "<one short sentence>", "ops": [{"action": "append_after" | "replace" | "delete", "blockId": "<id or null>", "markdown": "<markdown or null>"}]}
+${imageNote}`;
+}
+
 /** One-shot generation through the local \`claude\` CLI (subscription auth). */
 function runClaudeCli(
   prompt: string,
@@ -398,6 +428,7 @@ interface Turn {
  * the agent has genuine memory of what it already wrote.
  */
 export class CognoBrain {
+  private readonly provider: BrainProvider;
   private readonly anthropic: Anthropic | null;
   private readonly gemini: GoogleGenAI | null;
   private readonly history: Turn[] = [];
@@ -405,18 +436,18 @@ export class CognoBrain {
   private static readonly MAX_HISTORY = 10;
 
   constructor() {
-    const provider = brainProvider();
+    this.provider = brainProvider();
     // A jsdom `window` is installed for TipTap, which makes the SDK think it's
     // a browser; this is a trusted local process, so opt in explicitly.
     this.anthropic =
-      provider === 'anthropic-api'
+      this.provider === 'anthropic-api'
         ? new Anthropic({
             apiKey: process.env.ANTHROPIC_API_KEY!,
             dangerouslyAllowBrowser: true,
           })
         : null;
     this.gemini =
-      provider === 'gemini'
+      this.provider === 'gemini'
         ? new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY! })
         : null;
   }
@@ -454,11 +485,14 @@ Respond with your decision as JSON.`;
 
     let text: string;
     try {
-      text = this.anthropic
-        ? await this.thinkApi()
-        : this.gemini
-          ? await this.thinkGemini()
-          : await this.thinkCli();
+      text =
+        this.provider === 'dashscope'
+          ? await this.thinkDashScope()
+          : this.anthropic
+            ? await this.thinkApi()
+            : this.gemini
+              ? await this.thinkGemini()
+              : await this.thinkCli();
     } catch (err) {
       // Don't poison the history with a turn that got no answer.
       this.history.pop();
@@ -467,7 +501,7 @@ Respond with your decision as JSON.`;
 
     let parsed: { thought?: string; ops?: AgentOp[] };
     try {
-      // CLI replies may need loose extraction; both APIs return strict JSON.
+      // CLI / OpenAI-compatible JSON mode replies may need loose extraction.
       parsed = JSON.parse(
         this.anthropic || this.gemini ? text : extractJson(text)
       );
@@ -485,6 +519,19 @@ Respond with your decision as JSON.`;
 
     // Short rounds: ≤3 ops per turn — the work loop calls again immediately.
     return { thought: parsed.thought ?? '', ops: validateOps(parsed, 3) };
+  }
+
+  private async thinkDashScope(): Promise<string> {
+    return chatJsonWithDashScope(
+      [
+        { role: 'system', content: `${SYSTEM}${dashScopeJsonInstruction()}` },
+        ...this.history.map(t => ({ role: t.role, content: t.content })),
+      ],
+      {
+        model: brainModel(),
+        temperature: 0.6,
+      }
+    );
   }
 
   private async thinkGemini(): Promise<string> {
@@ -552,6 +599,14 @@ Respond with your decision as JSON.`;
 /** One-shot connectivity check — is the configured brain reachable? */
 export async function pingBrain(): Promise<string> {
   switch (brainProvider()) {
+    case 'dashscope': {
+      return (
+        await chatTextWithDashScope(
+          [{ role: 'user', content: 'Reply with exactly: pong' }],
+          { model: brainModel(), maxTokens: 16, temperature: 0 }
+        )
+      ).trim();
+    }
     case 'claude-cli':
       return (await runClaudeCli('Reply with exactly: pong', 60_000)).trim();
     case 'gemini': {

@@ -1,3 +1,4 @@
+import './env.js';
 import { Server } from '@hocuspocus/server';
 import { Database } from '@hocuspocus/extension-database';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
@@ -18,8 +19,10 @@ import { yDocToText, ingestNote } from './gbrain.js';
  */
 
 const port = Number(process.env.PORT) || 1234;
-const supabaseUrl = process.env.SUPABASE_URL;
-const supabaseKey = process.env.SUPABASE_ANON_KEY;
+const supabaseUrl =
+  process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL;
+const supabaseKey =
+  process.env.SUPABASE_ANON_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
 
 function parseNoteId(documentName: string): number | null {
   const m = documentName.match(/^note:(\d+)$/);
