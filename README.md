@@ -3,9 +3,9 @@
 A realtime collaborative canvas with an AI summarize action. Cogno's collaborative
 editor extracted into a standalone Next.js app: multiple people edit one shared
 document live (TipTap + Y.js synced through a Hocuspocus server), and any
-drag-selection can be summarized by Gemini into the shared canvas.
+drag-selection can be summarized by AI into the shared canvas.
 
-No auth. No database — the Hocuspocus server holds each room's document in memory.
+The app has no login flow. Supabase stores notes and their collaborative document state.
 
 The editor stack is ported from cogno's task-description editor: TipTap v3 +
 Collaboration (Y.js), the slash (`/`) block menu, tables, Mermaid diagrams,
@@ -18,7 +18,7 @@ Collaboration (Y.js), the slash (`/`) block menu, tables, Mermaid diagrams,
 - **Blocks** — `/` slash menu for headings, lists, tables, Mermaid, Excalidraw
   drawings, columns, etc.
 - **Summarize a selection** — drag-select text in the canvas; a floating
-  **Summarize** button appears; it sends just the selection to Gemini and inserts
+  **Summarize** button appears; it sends just the selection to the AI provider and inserts
   a 1–2 sentence summary as a blockquote right after it. The insert flows through
   the shared Y.Doc, so everyone sees it.
 
@@ -31,10 +31,10 @@ Collaboration (Y.js), the slash (`/`) block menu, tables, Mermaid diagrams,
 
 ## Architecture
 
-Two servers. No database.
+The app runs two servers and uses Supabase for note storage.
 
 ```
-browser ──┬─ HTTP ─────▶ ① Next.js app (UI + /api/ai → Gemini)   :3000  (deploy: Vercel)
+browser ──┬─ HTTP ─────▶ ① Next.js app (UI + /api/ai)            :3000  (deploy: Vercel)
           └─ WebSocket ▶ ② Hocuspocus realtime server            :1234  (deploy: Render)
                               ▲
 ③ AI agent (pnpm agent) ──────┘  headless TipTap client + Claude — joins rooms
@@ -42,11 +42,10 @@ browser ──┬─ HTTP ─────▶ ① Next.js app (UI + /api/ai → G
                                  CRDT edits), zero changes to ① or ②
 ```
 
-- **① Next.js app** (repo root) — serves the editor UI and the `/api/ai` route,
-  which calls Gemini server-side. `/` is the canvas (shared room `main`);
-  `/canvas/<room>` opens a named room.
-- **② `hocuspocus/`** — the realtime WebSocket server. In-memory only (nothing is
-  persisted across restarts). Deploy alone to Render.
+- **① Next.js app** (repo root) — serves the note list (`/` and `/notes`), the
+  editor (`/notes/<id>`), and `/api/ai`. The browser reads and writes note metadata in Supabase.
+- **② `hocuspocus/`** — the realtime WebSocket server. It stores collaborative
+  document state in Supabase when the database URL and key are configured.
 
 The browser reaches ② via `NEXT_PUBLIC_HOCUSPOCUS_URL`.
 
@@ -55,7 +54,10 @@ The browser reaches ② via `NEXT_PUBLIC_HOCUSPOCUS_URL`.
 | Variable | Side | Purpose |
 |---|---|---|
 | `NEXT_PUBLIC_HOCUSPOCUS_URL` | app (build-time) | WebSocket URL of ②. Inlined into the client bundle at build — changing it needs a rebuild. Default `ws://localhost:1234`. |
-| `GEMINI_API_KEY` | app (server) | Used by `/api/ai`. **Never** prefix with `NEXT_PUBLIC`. Get one at https://aistudio.google.com/apikey |
+| `NEXT_PUBLIC_SUPABASE_URL` | app, hocuspocus, agent | Project URL used for the notes database. |
+| `NEXT_PUBLIC_SUPABASE_ANON_KEY` | app, hocuspocus, agent | Project publishable key or legacy anon key. |
+| `DASHSCOPE_API_KEY` | app/agent (server) | Used by the DashScope text, voice, and collaborator features. |
+| `GEMINI_API_KEY` | app/agent (server) | Used for Gemini image generation or when Gemini is selected as the AI provider. |
 | `GEMINI_MODEL` | app (server) | Optional model override. Default `gemini-2.5-flash`. |
 | `GEMINI_IMAGE_MODEL` | app/agent (server) | Optional image model override. Default `gemini-3.1-flash-image`. |
 | `SUPABASE_URL` | app/agent (server) | Supabase project URL for generated image uploads. `NEXT_PUBLIC_SUPABASE_URL` also works, but server-only `SUPABASE_URL` is preferred. |
@@ -64,7 +66,7 @@ The browser reaches ② via `NEXT_PUBLIC_HOCUSPOCUS_URL`.
 | `SUPABASE_STORAGE_PREFIX` | app/agent (server) | Object prefix inside the bucket. Default `ai-images`. |
 | `PORT` | hocuspocus | Listen port. Default `1234`. |
 
-Copy `.env.example` → `.env.local` and fill in `GEMINI_API_KEY`.
+See [`.env.example`](.env.example) for the provider and model settings.
 
 For AI-generated images, create a public Supabase Storage bucket matching
 `SUPABASE_STORAGE_BUCKET`; inserted images use the bucket's public object URL,
@@ -87,20 +89,39 @@ the Summarize action works in the compose stack. Stop with `docker compose down`
 
 ## Run locally (dev, with hot reload)
 
-Two processes:
+Use Node.js 24 LTS and pnpm 9.15.0 for the web app. Copy `.env.example` to
+`.env.local` if it does not exist.
+
+1. In a dedicated Supabase development project with the Data API enabled, run
+   [the notes table SQL](scripts/setup-dev-supabase.sql), then run
+   [the notes policy SQL](scripts/setup-dev-notes-policies.sql) in the SQL Editor.
+   If `public.notes` already exists, run the policy SQL only. The policies let
+   anonymous clients read and write test notes in workspace `1`.
+2. Set `NEXT_PUBLIC_SUPABASE_URL` to the project URL and
+   `NEXT_PUBLIC_SUPABASE_ANON_KEY` to the project's publishable key (or legacy
+   anon key). Both servers read the root `.env.local`.
+3. For Web AI testing, set `AI_MOCK=1`. To use real text and voice AI, set
+   `DASHSCOPE_API_KEY` and remove `AI_MOCK=1`. To check the database connection
+   and, when its key is set, the configured agent model, run `pnpm check:ai --ping`
+   after installing the root dependencies.
+
+From the project root, start each service in its own terminal:
 
 ```bash
-# 1) realtime server (terminal A)
+# Terminal A — WebSocket on ws://localhost:1234
 cd hocuspocus
 npm install
-npm start                  # ws://localhost:1234
-
-# 2) Next.js app (terminal B)
-pnpm install
-pnpm dev                   # http://localhost:3000
+npm run dev
 ```
 
-`.env.local` already points the app at `ws://localhost:1234`.
+```bash
+# Terminal B — Web app on http://localhost:3000
+pnpm install
+pnpm dev
+```
+
+Restart both services after changing `.env.local`. After configuring DashScope,
+run `pnpm agent` in a third terminal if you want the AI collaborator.
 
 ## AI collaborator agent
 
@@ -134,12 +155,13 @@ lives on the note like a human teammate:
 
 | Provider | When | Models (deep / fast) |
 |---|---|---|
+| `dashscope` | `AGENT_BRAIN=dashscope` | `AGENT_MODEL` or `DASHSCOPE_MODEL` / same |
 | `anthropic-api` | `ANTHROPIC_API_KEY` set | `AGENT_MODEL` (claude-opus-4-8) / `AGENT_FAST_MODEL` (haiku 4.5) |
 | `claude-cli` | local dev, logged-in `claude` CLI, no keys needed | `sonnet` / `haiku` (subscription) |
 | `gemini` | `AGENT_BRAIN=gemini` or only `GEMINI_API_KEY` available | `GEMINI_MODEL` (gemini-2.5-flash) / same |
 
-Selection is automatic (`ANTHROPIC_API_KEY` → local CLI → `GEMINI_API_KEY`);
-force a family with `AGENT_BRAIN=claude|gemini`. **Production note:** servers
+The local template selects DashScope. Set `AGENT_BRAIN=dashscope|claude|gemini`
+to select a provider family. **Production note:** servers
 have no logged-in CLI — set `ANTHROPIC_API_KEY` or `GEMINI_API_KEY`. The
 compose stack runs the agent as its own service (`AGENT_BRAIN=gemini`,
 in-network `AGENT_HOCUSPOCUS_URL=ws://hocuspocus:1234`); standalone deploys
@@ -174,6 +196,4 @@ npx tsx agent/tools/presence-poc.ts 5    # types SLOWLY for ~15s, measures how f
 
 ## Notes / deferred
 
-- Persistence: swap the in-memory Hocuspocus server for
-  `@hocuspocus/extension-database` (Postgres) to survive restarts.
 - Auth is intentionally absent (hackathon scope).

@@ -1,4 +1,4 @@
-import * as Y from 'yjs';
+import type * as Y from 'yjs';
 
 /**
  * Push notes into the gbrain company brain as pages.
@@ -12,11 +12,10 @@ import * as Y from 'yjs';
 const BRIDGE_URL = process.env.GBRAIN_BRIDGE_URL || 'http://localhost:3131';
 const BRIDGE_TOKEN = process.env.GBRAIN_BRIDGE_TOKEN || '';
 
-/** Concatenate the text of one XML node (block or inline), recursively. */
+/** 递归提取 Yjs XML 节点中的正文。 */
 function nodeText(node: Y.XmlElement | Y.XmlFragment | Y.XmlText): string {
-  if (node instanceof Y.XmlText) {
-    // toString() serializes marks as XML tags (<bold>…</bold>); the delta gives
-    // the raw inserted characters, so bold/italic/etc. don't leak into the text.
+  // 用文本节点的 delta 读取纯文本，避免受 Yjs 模块实例和 XML 格式标记影响。
+  if ('toDelta' in node) {
     return node
       .toDelta()
       .map((op: { insert?: unknown }) =>

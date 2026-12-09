@@ -57,14 +57,12 @@ function applyNotesMutation(notes: Note[], detail: NotesMutationDetail) {
   return sortNotesByUpdatedAt(nextNotes);
 }
 
-/**
- * The list of notes. Used on the home page and in the `/notes/[id]` sidebar.
- * Each row has a ⋯ menu (Rename inline / Delete). Live-updates via realtime.
- */
+/** 在首页和笔记侧栏展示实时笔记列表，并提供新建、重命名和删除操作。 */
 export function NotesList({ variant = 'compact' }: NotesListProps) {
   const [notes, setNotes] = useState<Note[]>([]);
   const [loading, setLoading] = useState(true);
   const [creating, setCreating] = useState(false);
+  const [mutationError, setMutationError] = useState('');
   const [menuId, setMenuId] = useState<number | null>(null);
   const [editingId, setEditingId] = useState<number | null>(null);
   const [editingTitle, setEditingTitle] = useState('');
@@ -124,12 +122,16 @@ export function NotesList({ variant = 'compact' }: NotesListProps) {
     if (editingId != null) editInputRef.current?.focus();
   }, [editingId]);
 
+  // 创建成功后打开新笔记，失败时在列表中显示提示。
   async function onNew() {
     if (creating) return;
+    setMutationError('');
     setCreating(true);
     try {
       const note = await createNote();
       router.push(`/notes/${note.id}`);
+    } catch {
+      setMutationError('Could not create the note.');
     } finally {
       setCreating(false);
     }
@@ -141,19 +143,29 @@ export function NotesList({ variant = 'compact' }: NotesListProps) {
     setEditingId(note.id);
   }
 
+  // 保存标题，列表通过成功后的笔记更新事件刷新。
   async function commitRename(id: number) {
     const next = editingTitle.trim() || 'Untitled';
     setEditingId(null);
-    setNotes(prev => prev.map(n => (n.id === id ? { ...n, title: next } : n)));
-    await renameNote(id, next);
+    setMutationError('');
+    try {
+      await renameNote(id, next);
+    } catch {
+      setMutationError('Could not rename the note.');
+    }
   }
 
+  // 确认删除后保存软删除状态，成功后再退出当前笔记。
   async function onDelete(id: number) {
     setMenuId(null);
     if (!window.confirm('Delete this note?')) return;
-    setNotes(prev => prev.filter(n => n.id !== id));
-    await softDeleteNote(id);
-    if (id === activeId) router.push('/notes');
+    setMutationError('');
+    try {
+      await softDeleteNote(id);
+      if (id === activeId) router.push('/notes');
+    } catch {
+      setMutationError('Could not delete the note.');
+    }
   }
 
   return (
@@ -190,6 +202,11 @@ export function NotesList({ variant = 'compact' }: NotesListProps) {
           )}
         </button>
       </div>
+      {mutationError && (
+        <p role='alert' className='pb-2 text-sm text-text-secondary'>
+          {mutationError}
+        </p>
+      )}
       <div
         className={`min-h-0 flex-1 overflow-y-auto pb-3 ${
           isSpacious ? 'space-y-2 px-0 pt-2' : 'px-2'

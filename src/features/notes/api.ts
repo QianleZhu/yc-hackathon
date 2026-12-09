@@ -51,11 +51,14 @@ export async function renameNote(id: number, title: string): Promise<Note> {
   return note;
 }
 
+// 更新软删除时间，确认数据库修改了目标笔记后再通知列表。
 export async function softDeleteNote(id: number): Promise<void> {
   const { error } = await supabase
     .from('notes')
     .update({ deleted_at: new Date().toISOString() })
-    .eq('id', id);
+    .eq('id', id)
+    .select('id')
+    .single();
   if (error) throw error;
   emitNotesMutation({ type: 'delete', id });
 }
